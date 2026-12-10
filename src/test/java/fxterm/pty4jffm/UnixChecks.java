@@ -8,7 +8,7 @@ final class UnixChecks {
 
     static List<Checks.Body> all() {
         return List.of(UnixChecks::exitCode, Check::badProgram, UnixChecks::unicode, UnixChecks::controllingTerminal, UnixChecks::ctrlC,
-                UnixChecks::jobControl, UnixChecks::resize, UnixChecks::longOutput, UnixChecks::teardown, UnixChecks::leaks);
+                UnixChecks::jobControl, UnixChecks::resize, UnixChecks::longOutput, UnixChecks::largePaste, UnixChecks::endDuringWrite, UnixChecks::teardown, UnixChecks::leaks);
     }
 
     static PtyProcess bash() throws IOException { return start("bash", "--norc", "--noprofile", "-i"); }
@@ -81,6 +81,48 @@ final class UnixChecks {
         var done = p.waitFor(60, TimeUnit.SECONDS);
         check("long output, 200000 lines", done && await(out, "\n200000", 5000), "done=" + done + " chars=" + out.length());
     }
+
+    /** A paste far larger than the pty's queues, written in one call while the output is read: the write must return
+     *  and cat's copy must come back whole, which needs the reader to drain while the writer is blocked in write(2).
+     *  Echo is off because the kernel drops echo it cannot queue while the output is backed up. */
+    static void largePaste() throws Exception {
+        var p = start("sh", "-c", "stty -echo && echo paste-ready && exec cat");
+        var out = drain(p);
+        check("large paste: cat ready", await(out, "paste-ready", 5000), out.toString());
+        var line = "x".repeat(70) + "\n";
+        var lines = 256 * 1024 / line.length();
+        var paste = line.repeat(lines) + "paste-end\n";
+        var failure = new AtomicReference<Throwable>();
+        var writer = Thread.ofPlatform().daemon().start(() -> {
+            try { type(p, paste); } catch (Throwable e) { failure.set(e); }
+        });
+        writer.join(30_000);
+        check("large paste: the write returns", !writer.isAlive() && failure.get() == null,
+                writer.isAlive() ? "still blocked after 30 s, read " + out.length() + " chars" : "failed: " + failure.get());
+        var expected = (long) lines * 70;
+        check("large paste: output read whole", await(out, "paste-end", 10_000) && xs(out) == expected,
+                "x read " + xs(out) + " of " + expected);
+        p.destroyForcibly();
+        p.waitFor(10, TimeUnit.SECONDS);
+    }
+
+    /** The child ends while a write is blocked in write(2): the reader must still reach the end. Linux may never wake
+     *  that writer, so only the reader is checked, and the writer is left to its daemon thread. */
+    static void endDuringWrite() throws Exception {
+        var p = start("sh", "-c", "sleep 1");
+        var ended = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            try { p.getInputStream().readAllBytes(); } catch (IOException ignored) {}
+            ended.countDown();
+        });
+        Thread.ofPlatform().daemon().start(() -> {
+            try { type(p, ("x".repeat(70) + "\n").repeat(15_000)); } catch (IOException ignored) {}
+        });
+        check("child ends during a write: exits", p.waitFor(10, TimeUnit.SECONDS), "still running");
+        check("child ends during a write: the reader reaches the end", ended.await(5, TimeUnit.SECONDS), "reader still blocked");
+    }
+
+    static long xs(StringBuffer sb) { return sb.chars().filter(c -> c == 'x').count(); }
 
     static void teardown() throws Exception {
         var p = bash();

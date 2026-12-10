@@ -2,24 +2,30 @@ package fxterm.pty4jffm.unix;
 
 import module java.base;
 
-/** Blocking streams over the pty master. The fd is closed by the reader when it reaches the end, or after the process
- *  has ended by {@link #closeWhenIdle()} when nobody reads any more (a terminal widget stops reading when its tab
- *  closes). Every close happens under the lock the writer takes and never while a read is inside the syscall, so no
- *  read or write can land on a reused fd number. */
+/** Blocking streams over the pty master. The fd is closed once a close has been asked for, by the reader at its end
+ *  or after the process has ended by {@link #closeWhenIdle()} when nobody reads any more (a terminal widget stops
+ *  reading when its tab closes), and by whichever call ends last if one is in progress: new calls are refused
+ *  meanwhile, so no read or write can land on a reused fd number. This object's lock guards the close only and is
+ *  never held during a read or a write: a writer blocked in write(2) while the pty's input queue is full must not
+ *  keep the reader from draining the output the child is waiting to write, or neither would ever move. A write that
+ *  never returns (Linux does not always wake a writer when the child goes) keeps the fd open. */
 final class FdStreams {
     final Posix posix;
     final int fd;
-    boolean closed, reading, closeAfterRead;
+    boolean closed, closing;
+    int calls;
 
     FdStreams(Posix posix, int fd) { this.posix = posix; this.fd = fd; }
 
-    synchronized void closeFd() { if (!closed) { closed = true; posix.close(fd); } }
+    synchronized void closeWhenIdle() { closing = true; closeIfIdle(); }
 
-    synchronized void closeWhenIdle() { if (reading) closeAfterRead = true; else closeFd(); }
+    /** Before a read or a write: false once the fd is closed or about to be. */
+    synchronized boolean begin() { if (closing) return false; calls++; return true; }
 
-    synchronized boolean beginRead() { if (closed) return false; reading = true; return true; }
+    /** After a read or a write; {@code last} asks for the close, as the reader does at the end. */
+    synchronized void end(boolean last) { calls--; if (last) closing = true; closeIfIdle(); }
 
-    synchronized void endRead(boolean end) { reading = false; if (end || closeAfterRead) closeFd(); }
+    private void closeIfIdle() { if (closing && calls == 0 && !closed) { closed = true; posix.close(fd); } }
 
     InputStream in() {
         return new InputStream() {
@@ -32,11 +38,13 @@ final class FdStreams {
             }
 
             @Override public synchronized int read(byte[] b, int off, int len) {
+                Objects.checkFromIndexSize(off, len, b.length);
                 if (eof) return -1;
                 if (len == 0) return 0;
-                if (!beginRead()) { eof = true; return -1; }
-                var n = (int) posix.read(fd, buf, Math.min(len, buf.byteSize()));
-                endRead(n <= 0);
+                if (!begin()) { eof = true; return -1; }
+                var n = -1;
+                try { n = (int) posix.read(fd, buf, Math.min(len, buf.byteSize())); }
+                finally { end(n <= 0); }
                 if (n <= 0) { eof = true; return -1; }
                 MemorySegment.copy(buf, ValueLayout.JAVA_BYTE, 0, b, off, n);
                 return n;
@@ -44,26 +52,27 @@ final class FdStreams {
         };
     }
 
+    /** Writers are kept in turn by the stream's own lock, not by this object's. */
     OutputStream out() {
         return new OutputStream() {
             final MemorySegment buf = Arena.ofAuto().allocate(64 * 1024);
 
             @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
 
-            @Override public void write(byte[] b, int off, int len) throws IOException {
-                synchronized (FdStreams.this) {
-                    while (len > 0) {
-                        if (closed) throw new IOException("the terminal is closed");
-                        var n = (int) Math.min(len, buf.byteSize());
-                        MemorySegment.copy(b, off, buf, ValueLayout.JAVA_BYTE, 0, n);
-                        var done = 0;
-                        while (done < n) {
-                            var w = posix.write(fd, buf.asSlice(done), n - done);
-                            if (w <= 0) throw new IOException("write to the terminal failed");
-                            done += (int) w;
-                        }
-                        off += n; len -= n;
+            @Override public synchronized void write(byte[] b, int off, int len) throws IOException {
+                Objects.checkFromIndexSize(off, len, b.length);
+                while (len > 0) {
+                    var n = (int) Math.min(len, buf.byteSize());
+                    MemorySegment.copy(b, off, buf, ValueLayout.JAVA_BYTE, 0, n);
+                    for (var done = 0; done < n; ) {
+                        if (!begin()) throw new IOException("the terminal is closed");
+                        var w = -1L;
+                        try { w = posix.write(fd, buf.asSlice(done), n - done); }
+                        finally { end(false); }
+                        if (w <= 0) throw new IOException("write to the terminal failed");
+                        done += (int) w;
                     }
+                    off += n; len -= n;
                 }
             }
         };

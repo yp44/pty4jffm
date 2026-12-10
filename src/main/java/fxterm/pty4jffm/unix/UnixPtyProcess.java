@@ -21,7 +21,8 @@ public final class UnixPtyProcess extends PtyProcess {
         Thread.ofPlatform().daemon().name("pty4jffm-wait-" + pid).start(this::watch);
     }
 
-    /** After the exit, a reader still draining gets three seconds to reach the end itself; then an abandoned fd is closed. */
+    /** After the exit, a reader still draining gets three seconds to reach the end itself; then an abandoned fd is closed,
+     *  as soon as no read or write is in progress. */
     void watch() {
         exit.complete(exitCode(posix.waitpid(pid)));
         try { Thread.sleep(3_000); } catch (InterruptedException ignored) {}
